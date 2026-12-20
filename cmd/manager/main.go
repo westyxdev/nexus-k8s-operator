@@ -135,62 +135,12 @@ func run(ctx context.Context, cfg config, slogger *slog.Logger) error {
 
 	tokenRequester := &nexusclient.KubeTokenRequester{Clientset: clientset}
 
-	if err := (&controller.NexusConnectionReconciler{
-		Client:         mgr.GetClient(),
-		APIReader:      mgr.GetAPIReader(),
-		Scheme:         mgr.GetScheme(),
-		Recorder:       mgr.GetEventRecorderFor("nexus-connection-controller"),
-		NexusClient:    nxClient,
-		TokenRequester: tokenRequester,
-		BridgeAudience: cfg.bridgeAudience,
-		BridgeTokenTTL: controller.DefaultBridgeTokenTTL,
-	}).SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("registering NexusConnection controller: %w", err)
+	cleanup, err := registerRunnables(ctx, mgr, clientset, tokenRequester, nxClient, cfg)
+	if err != nil {
+		return err
 	}
-
-	if cfg.mode == modeOperator || cfg.mode == modeAll {
-		streamMgr := controller.NewStreamManager(ctx, nxClient)
-		defer streamMgr.StopAll()
-
-		if err := (&controller.NexusSecretReconciler{
-			Client:         mgr.GetClient(),
-			APIReader:      mgr.GetAPIReader(),
-			Scheme:         mgr.GetScheme(),
-			Recorder:       mgr.GetEventRecorderFor("nexus-secret-controller"),
-			NexusClient:    nxClient,
-			TokenRequester: tokenRequester,
-			WIFAudience:    cfg.wifAudience,
-			AllowRollout:   cfg.enableRollout,
-			StreamManager:  streamMgr,
-		}).SetupWithManager(mgr); err != nil {
-			return fmt.Errorf("registering NexusSecret controller: %w", err)
-		}
-	}
-
-	if cfg.mode == modeESOBridge || cfg.mode == modeAll {
-		bridgeSrv, err := esobridge.NewServer(
-			esobridge.ServerConfig{
-				ListenAddr:     cfg.bridgeBindAddr,
-				TLSCertPath:    cfg.bridgeTLSCert,
-				TLSKeyPath:     cfg.bridgeTLSKey,
-				BridgeAudience: cfg.bridgeAudience,
-				WIFAudience:    cfg.wifAudience,
-				CacheTTL:       cfg.bridgeCacheTTL,
-				RateLimitRPM:   cfg.bridgeRateLimitRPM,
-				RateLimitBurst: cfg.bridgeRateLimitBurst,
-			},
-			mgr.GetClient(),
-			&esobridge.KubeTokenReviewer{Clientset: clientset},
-			tokenRequester,
-			nxClient,
-		)
-		if err != nil {
-			return fmt.Errorf("initializing ESO WIF bridge: %w", err)
-		}
-		bridgeSrv.SetAPIReader(mgr.GetAPIReader())
-		if err := mgr.Add(bridgeSrv); err != nil {
-			return fmt.Errorf("adding ESO WIF bridge to manager: %w", err)
-		}
+	if cleanup != nil {
+		defer cleanup()
 	}
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
@@ -202,4 +152,89 @@ func run(ctx context.Context, cfg config, slogger *slog.Logger) error {
 
 	slogger.Info("starting nexus-k8s-operator", "mode", cfg.mode, "wif_audience", cfg.wifAudience)
 	return mgr.Start(ctx)
+}
+
+func registerRunnables(
+	ctx context.Context,
+	mgr ctrl.Manager,
+	clientset kubernetes.Interface,
+	tokenRequester nexusclient.TokenRequester,
+	nxClient *nexusclient.Client,
+	cfg config,
+) (func(), error) {
+	if err := (&controller.NexusConnectionReconciler{
+		Client:         mgr.GetClient(),
+		APIReader:      mgr.GetAPIReader(),
+		Scheme:         mgr.GetScheme(),
+		Recorder:       mgr.GetEventRecorderFor("nexus-connection-controller"),
+		NexusClient:    nxClient,
+		TokenRequester: tokenRequester,
+		BridgeAudience: cfg.bridgeAudience,
+		BridgeTokenTTL: controller.DefaultBridgeTokenTTL,
+	}).SetupWithManager(mgr); err != nil {
+		return nil, fmt.Errorf("registering NexusConnection controller: %w", err)
+	}
+
+	var cleanup func()
+	if cfg.mode == modeOperator || cfg.mode == modeAll {
+		streamMgr := controller.NewStreamManager(ctx, nxClient)
+		cleanup = streamMgr.StopAll
+		if err := (&controller.NexusSecretReconciler{
+			Client:         mgr.GetClient(),
+			APIReader:      mgr.GetAPIReader(),
+			Scheme:         mgr.GetScheme(),
+			Recorder:       mgr.GetEventRecorderFor("nexus-secret-controller"),
+			NexusClient:    nxClient,
+			TokenRequester: tokenRequester,
+			WIFAudience:    cfg.wifAudience,
+			AllowRollout:   cfg.enableRollout,
+			StreamManager:  streamMgr,
+		}).SetupWithManager(mgr); err != nil {
+			streamMgr.StopAll()
+			return nil, fmt.Errorf("registering NexusSecret controller: %w", err)
+		}
+	}
+
+	if cfg.mode == modeESOBridge || cfg.mode == modeAll {
+		if err := registerESOBridge(mgr, clientset, tokenRequester, nxClient, cfg); err != nil {
+			if cleanup != nil {
+				cleanup()
+			}
+			return nil, err
+		}
+	}
+	return cleanup, nil
+}
+
+func registerESOBridge(
+	mgr ctrl.Manager,
+	clientset kubernetes.Interface,
+	tokenRequester nexusclient.TokenRequester,
+	nxClient *nexusclient.Client,
+	cfg config,
+) error {
+	bridgeSrv, err := esobridge.NewServer(
+		esobridge.ServerConfig{
+			ListenAddr:     cfg.bridgeBindAddr,
+			TLSCertPath:    cfg.bridgeTLSCert,
+			TLSKeyPath:     cfg.bridgeTLSKey,
+			BridgeAudience: cfg.bridgeAudience,
+			WIFAudience:    cfg.wifAudience,
+			CacheTTL:       cfg.bridgeCacheTTL,
+			RateLimitRPM:   cfg.bridgeRateLimitRPM,
+			RateLimitBurst: cfg.bridgeRateLimitBurst,
+		},
+		mgr.GetClient(),
+		&esobridge.KubeTokenReviewer{Clientset: clientset},
+		tokenRequester,
+		nxClient,
+	)
+	if err != nil {
+		return fmt.Errorf("initializing ESO WIF bridge: %w", err)
+	}
+	bridgeSrv.SetAPIReader(mgr.GetAPIReader())
+	if err := mgr.Add(bridgeSrv); err != nil {
+		return fmt.Errorf("adding ESO WIF bridge to manager: %w", err)
+	}
+	return nil
 }

@@ -127,6 +127,31 @@ func TestNewServer_RefusesStartupWithoutTLS(t *testing.T) {
 	}
 }
 
+func assertUniformBridge404s(t *testing.T, doReq func(path, token string) *httptest.ResponseRecorder) {
+	t.Helper()
+	expected404 := "{\"error\":\"not_found\"}\n"
+	uniformCases := []struct {
+		name  string
+		path  string
+		token string
+	}{
+		{name: "cross-ns list", path: "/v1/connections/payments/secrets", token: "nsa-token"},
+		{name: "cross-ns single", path: "/v1/connections/payments/secrets/DB_PASS", token: "nsa-token"},
+		{name: "missing conn list", path: "/v1/connections/does-not-exist/secrets", token: "reader-1-token"},
+		{name: "missing conn single", path: "/v1/connections/does-not-exist/secrets/DB_PASS", token: "reader-1-token"},
+		{name: "unlisted SA list", path: "/v1/connections/payments/secrets", token: "unlisted-sa-token"},
+		{name: "unlisted SA single", path: "/v1/connections/payments/secrets/DB_PASS", token: "unlisted-sa-token"},
+		{name: "forbidden key single", path: "/v1/connections/payments/secrets/ADMIN_KEY", token: "reader-1-token"},
+		{name: "missing key single", path: "/v1/connections/payments/secrets/NO_SUCH_KEY", token: "reader-1-token"},
+	}
+	for _, tc := range uniformCases {
+		rec := doReq(tc.path, tc.token)
+		if rec.Code != http.StatusNotFound || rec.Body.String() != expected404 {
+			t.Fatalf("%s: got %d %q, want 404 %q", tc.name, rec.Code, rec.Body.String(), expected404)
+		}
+	}
+}
+
 func TestESOBridge_SecurityInvariantsAndCaching(t *testing.T) {
 	t.Parallel()
 
@@ -246,28 +271,8 @@ func TestESOBridge_SecurityInvariantsAndCaching(t *testing.T) {
 		t.Fatalf("wrong audience status = %d, want 401", rec.Code)
 	}
 
-	// 2. Cross-namespace caller (ns-a requesting ns-b's connection) gets uniform 404.
-	expected404 := "{\"error\":\"not_found\"}\n"
-	uniformCases := []struct {
-		name  string
-		path  string
-		token string
-	}{
-		{name: "cross-ns list", path: "/v1/connections/payments/secrets", token: "nsa-token"},
-		{name: "cross-ns single", path: "/v1/connections/payments/secrets/DB_PASS", token: "nsa-token"},
-		{name: "missing conn list", path: "/v1/connections/does-not-exist/secrets", token: "reader-1-token"},
-		{name: "missing conn single", path: "/v1/connections/does-not-exist/secrets/DB_PASS", token: "reader-1-token"},
-		{name: "unlisted SA list", path: "/v1/connections/payments/secrets", token: "unlisted-sa-token"},
-		{name: "unlisted SA single", path: "/v1/connections/payments/secrets/DB_PASS", token: "unlisted-sa-token"},
-		{name: "forbidden key single", path: "/v1/connections/payments/secrets/ADMIN_KEY", token: "reader-1-token"},
-		{name: "missing key single", path: "/v1/connections/payments/secrets/NO_SUCH_KEY", token: "reader-1-token"},
-	}
-	for _, tc := range uniformCases {
-		rec := doReq(tc.path, tc.token)
-		if rec.Code != http.StatusNotFound || rec.Body.String() != expected404 {
-			t.Fatalf("%s: got %d %q, want 404 %q", tc.name, rec.Code, rec.Body.String(), expected404)
-		}
-	}
+	// 2. Cross-namespace, missing connection, unlisted SA, forbidden key, and missing key all return uniform 404.
+	assertUniformBridge404s(t, doReq)
 
 	// 3. Authorized list endpoint: omits type=="file" AND filters by allowedKeys (ADMIN_KEY excluded).
 	listRec := doReq("/v1/connections/payments/secrets", "reader-1-token")

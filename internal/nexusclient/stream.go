@@ -42,45 +42,58 @@ func (c *Client) RunStream(
 
 	backoff := initialStreamBackoff
 	consecutiveImmediate := 0
-	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-
+	for ctx.Err() == nil {
 		reconnectImmediately, hadEvent, err := c.streamOnce(ctx, endpoint, creds, handlers)
-		if handlers.OnState != nil {
-			handlers.OnState(false)
-		}
+		notifyState(handlers.OnState, false)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 
-		if hadEvent {
-			consecutiveImmediate = 0
-			backoff = initialStreamBackoff
-		}
-		if reconnectImmediately && consecutiveImmediate == 0 {
-			consecutiveImmediate++
-			backoff = initialStreamBackoff
+		if shouldReconnectNow(reconnectImmediately, hadEvent, &consecutiveImmediate, &backoff) {
 			continue
-		}
-		if !reconnectImmediately {
-			consecutiveImmediate = 0
 		}
 		if errors.Is(err, ErrUnauthorized) {
 			creds.Invalidate()
 		}
 
-		wait := jitteredBackoff(backoff)
-		backoff = min(backoff*2, maxStreamBackoff)
-
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
+		if err := sleepWithContext(ctx, jitteredBackoff(backoff)); err != nil {
+			return err
 		}
+		backoff = min(backoff*2, maxStreamBackoff)
+	}
+	return ctx.Err()
+}
+
+func notifyState(onState func(bool), connected bool) {
+	if onState != nil {
+		onState(connected)
+	}
+}
+
+func shouldReconnectNow(immediate, hadEvent bool, consecutiveImmediate *int, backoff *time.Duration) bool {
+	if hadEvent {
+		*consecutiveImmediate = 0
+		*backoff = initialStreamBackoff
+	}
+	if immediate && *consecutiveImmediate == 0 {
+		*consecutiveImmediate++
+		*backoff = initialStreamBackoff
+		return true
+	}
+	if !immediate {
+		*consecutiveImmediate = 0
+	}
+	return false
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 
@@ -159,36 +172,11 @@ func readSSEFrames(r io.Reader, onEvent func(StreamEvent)) (bool, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 4096), maxSSELineBytes)
 
-	var eventType string
-	var dataLines []string
-
+	var state sseFrameState
 	for scanner.Scan() {
 		line := strings.TrimSuffix(scanner.Text(), "\r")
-		if line == "" {
-			if len(dataLines) == 0 && eventType == "" {
-				continue
-			}
-			ev := parseSSEEvent(eventType, strings.Join(dataLines, "\n"))
-			eventType = ""
-			dataLines = dataLines[:0]
-			if ev.Type == "auth_expiring" {
-				return true, nil
-			}
-			if onEvent != nil && ev.Type != "" {
-				onEvent(ev)
-			}
-			continue
-		}
-
-		if strings.HasPrefix(line, ":") {
-			continue // keepalive comment
-		}
-		if val, ok := strings.CutPrefix(line, "event:"); ok {
-			eventType = strings.TrimSpace(val)
-			continue
-		}
-		if val, ok := strings.CutPrefix(line, "data:"); ok {
-			dataLines = append(dataLines, strings.TrimSpace(val))
+		if state.feedLine(line, onEvent) {
+			return true, nil
 		}
 	}
 
@@ -196,6 +184,44 @@ func readSSEFrames(r io.Reader, onEvent func(StreamEvent)) (bool, error) {
 		return false, err
 	}
 	return false, io.EOF
+}
+
+type sseFrameState struct {
+	eventType string
+	dataLines []string
+}
+
+func (s *sseFrameState) feedLine(line string, onEvent func(StreamEvent)) bool {
+	if line == "" {
+		return s.flush(onEvent)
+	}
+	if strings.HasPrefix(line, ":") {
+		return false
+	}
+	if val, ok := strings.CutPrefix(line, "event:"); ok {
+		s.eventType = strings.TrimSpace(val)
+		return false
+	}
+	if val, ok := strings.CutPrefix(line, "data:"); ok {
+		s.dataLines = append(s.dataLines, strings.TrimSpace(val))
+	}
+	return false
+}
+
+func (s *sseFrameState) flush(onEvent func(StreamEvent)) bool {
+	if len(s.dataLines) == 0 && s.eventType == "" {
+		return false
+	}
+	ev := parseSSEEvent(s.eventType, strings.Join(s.dataLines, "\n"))
+	s.eventType = ""
+	s.dataLines = s.dataLines[:0]
+	if ev.Type == "auth_expiring" {
+		return true
+	}
+	if onEvent != nil && ev.Type != "" {
+		onEvent(ev)
+	}
+	return false
 }
 
 func parseSSEEvent(eventType, data string) StreamEvent {
