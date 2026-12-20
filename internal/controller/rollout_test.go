@@ -197,22 +197,111 @@ func newTestStatefulSet(ns, name, initialHash string) *appsv1.StatefulSet {
 	}
 }
 
+type rolloutTestCase struct {
+	name           string
+	workloadKind   string
+	workloadName   string
+	initialHash    string
+	contentHash    string
+	nilAPIReader   bool
+	wantPatchCalls int32
+	wantGetCalls   int32
+	wantFinalHash  string
+}
+
+func newTestWorkload(ns, kind, name, initialHash string) client.Object {
+	if kind == "Deployment" {
+		return newTestDeployment(ns, name, initialHash)
+	}
+	return newTestStatefulSet(ns, name, initialHash)
+}
+
+func assertWorkloadSyncHash(
+	t *testing.T,
+	backing client.Client,
+	kind string,
+	key types.NamespacedName,
+	wantHash string,
+) {
+	t.Helper()
+	var gotHash string
+	if kind == "Deployment" {
+		var dep appsv1.Deployment
+		if err := backing.Get(t.Context(), key, &dep); err != nil {
+			t.Fatalf("reading updated Deployment: %v", err)
+		}
+		gotHash = dep.Spec.Template.Annotations[v1alpha1.SyncHashAnnotation]
+	} else {
+		var sts appsv1.StatefulSet
+		if err := backing.Get(t.Context(), key, &sts); err != nil {
+			t.Fatalf("reading updated StatefulSet: %v", err)
+		}
+		gotHash = sts.Spec.Template.Annotations[v1alpha1.SyncHashAnnotation]
+	}
+	if gotHash != wantHash {
+		t.Errorf("%s sync-hash = %q, want %q", kind, gotHash, wantHash)
+	}
+}
+
+func runRolloutTestCase(t *testing.T, ns string, tt rolloutTestCase) {
+	t.Helper()
+
+	s := newRolloutTestScheme(t)
+	initObj := newTestWorkload(ns, tt.workloadKind, tt.workloadName, tt.initialHash)
+	backing := fake.NewClientBuilder().WithScheme(s).WithObjects(initObj).Build()
+	wrappedClient := &noWorkloadListClient{
+		Client:          backing,
+		forbidCachedGet: !tt.nilAPIReader,
+	}
+	uncachedReader := &uncachedNoListReader{Reader: backing}
+
+	var apiReader client.Reader = uncachedReader
+	if tt.nilAPIReader {
+		apiReader = nil
+	}
+
+	rollout := &v1alpha1.RolloutSpec{
+		Enabled: true,
+		Workloads: []v1alpha1.RolloutWorkloadRef{
+			{Kind: tt.workloadKind, Name: tt.workloadName},
+		},
+	}
+
+	err := controller.TriggerRollouts(
+		t.Context(),
+		apiReader,
+		wrappedClient,
+		ns,
+		rollout,
+		tt.contentHash,
+	)
+	if err != nil {
+		t.Fatalf("TriggerRollouts() unexpected error: %v", err)
+	}
+
+	if got := wrappedClient.patchCalls.Load(); got != tt.wantPatchCalls {
+		t.Errorf("patch calls = %d, want %d", got, tt.wantPatchCalls)
+	}
+	if got := uncachedReader.getCalls.Load(); got != tt.wantGetCalls {
+		t.Errorf("uncached APIReader get calls = %d, want %d", got, tt.wantGetCalls)
+	}
+
+	key := types.NamespacedName{Namespace: ns, Name: tt.workloadName}
+	assertWorkloadSyncHash(
+		t,
+		backing,
+		tt.workloadKind,
+		key,
+		tt.wantFinalHash,
+	)
+}
+
 func TestTriggerRollouts(t *testing.T) {
 	t.Parallel()
 
 	const ns = "rollout-ns"
 
-	tests := []struct {
-		name           string
-		workloadKind   string
-		workloadName   string
-		initialHash    string
-		contentHash    string
-		nilAPIReader   bool
-		wantPatchCalls int32
-		wantGetCalls   int32
-		wantFinalHash  string
-	}{
+	tests := []rolloutTestCase{
 		{
 			name:           "Deployment hash changed triggers patch via uncached APIReader",
 			workloadKind:   "Deployment",
@@ -269,72 +358,7 @@ func TestTriggerRollouts(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-
-			s := newRolloutTestScheme(t)
-			var initObj client.Object
-			if tt.workloadKind == "Deployment" {
-				initObj = newTestDeployment(ns, tt.workloadName, tt.initialHash)
-			} else {
-				initObj = newTestStatefulSet(ns, tt.workloadName, tt.initialHash)
-			}
-
-			backing := fake.NewClientBuilder().WithScheme(s).WithObjects(initObj).Build()
-			wrappedClient := &noWorkloadListClient{
-				Client:          backing,
-				forbidCachedGet: !tt.nilAPIReader,
-			}
-			uncachedReader := &uncachedNoListReader{Reader: backing}
-
-			var apiReader client.Reader = uncachedReader
-			if tt.nilAPIReader {
-				apiReader = nil
-			}
-
-			rollout := &v1alpha1.RolloutSpec{
-				Enabled: true,
-				Workloads: []v1alpha1.RolloutWorkloadRef{
-					{Kind: tt.workloadKind, Name: tt.workloadName},
-				},
-			}
-
-			err := controller.TriggerRollouts(
-				t.Context(),
-				apiReader,
-				wrappedClient,
-				ns,
-				rollout,
-				tt.contentHash,
-			)
-			if err != nil {
-				t.Fatalf("TriggerRollouts() unexpected error: %v", err)
-			}
-
-			if got := wrappedClient.patchCalls.Load(); got != tt.wantPatchCalls {
-				t.Errorf("patch calls = %d, want %d", got, tt.wantPatchCalls)
-			}
-			if got := uncachedReader.getCalls.Load(); got != tt.wantGetCalls {
-				t.Errorf("uncached APIReader get calls = %d, want %d", got, tt.wantGetCalls)
-			}
-
-			key := types.NamespacedName{Namespace: ns, Name: tt.workloadName}
-			if tt.workloadKind == "Deployment" {
-				var got appsv1.Deployment
-				if err := backing.Get(t.Context(), key, &got); err != nil {
-					t.Fatalf("reading updated Deployment: %v", err)
-				}
-				if gotHash := got.Spec.Template.Annotations[v1alpha1.SyncHashAnnotation]; gotHash != tt.wantFinalHash {
-					t.Errorf("Deployment sync-hash = %q, want %q", gotHash, tt.wantFinalHash)
-				}
-				return
-			}
-
-			var got appsv1.StatefulSet
-			if err := backing.Get(t.Context(), key, &got); err != nil {
-				t.Fatalf("reading updated StatefulSet: %v", err)
-			}
-			if gotHash := got.Spec.Template.Annotations[v1alpha1.SyncHashAnnotation]; gotHash != tt.wantFinalHash {
-				t.Errorf("StatefulSet sync-hash = %q, want %q", gotHash, tt.wantFinalHash)
-			}
+			runRolloutTestCase(t, ns, tt)
 		})
 	}
 }
