@@ -16,7 +16,10 @@ import (
 )
 
 // DefaultBridgeAudience is the dedicated TokenReview audience required for ESO bridge callers.
-const DefaultBridgeAudience = "nexus-eso-bridge"
+const (
+	DefaultBridgeAudience = "nexus-eso-bridge"
+	bearerPrefix          = "Bearer "
+)
 
 var (
 	// ErrUnauthenticated indicates missing, invalid, wrong-audience, or non-ServiceAccount bearer token.
@@ -98,13 +101,13 @@ func ParseServiceAccountUsername(username string) (*CallerIdentity, error) {
 // ExtractBearerToken extracts a non-empty bearer token from the Authorization header.
 func ExtractBearerToken(r *http.Request) (string, bool) {
 	authz := r.Header.Get("Authorization")
-	if len(authz) <= len("Bearer ") {
+	if len(authz) <= len(bearerPrefix) {
 		return "", false
 	}
-	if !strings.EqualFold(authz[:len("Bearer ")], "Bearer ") {
+	if !strings.EqualFold(authz[:len(bearerPrefix)], bearerPrefix) {
 		return "", false
 	}
-	token := strings.TrimSpace(authz[len("Bearer "):])
+	token := strings.TrimSpace(authz[len(bearerPrefix):])
 	if token == "" {
 		return "", false
 	}

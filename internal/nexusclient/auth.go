@@ -94,7 +94,9 @@ func (a *APIKeyCredential) ApplyAuth(_ context.Context, req *http.Request) error
 }
 
 // Invalidate is a no-op for static API keys.
-func (a *APIKeyCredential) Invalidate() {}
+func (a *APIKeyCredential) Invalidate() {
+	// Static wxs_ API keys have no cached session token to invalidate.
+}
 
 // ExpiresAt returns zero time because API keys do not carry a session expiry.
 func (a *APIKeyCredential) ExpiresAt() time.Time {

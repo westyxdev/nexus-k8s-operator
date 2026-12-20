@@ -106,8 +106,84 @@ func createTestNamespace(t *testing.T, prefix string) string {
 	return ns.Name
 }
 
+func mustCreate(t *testing.T, obj client.Object) {
+	t.Helper()
+	if err := testClient.Create(context.Background(), obj); err != nil {
+		t.Fatalf("creating %T %s: %v", obj, obj.GetName(), err)
+	}
+}
+
+func mustGet(t *testing.T, key types.NamespacedName, obj client.Object) {
+	t.Helper()
+	if err := testClient.Get(context.Background(), key, obj); err != nil {
+		t.Fatalf("getting %T %s: %v", obj, key, err)
+	}
+}
+
+func mustReconcile(t *testing.T, r *controller.NexusSecretReconciler, req ctrl.Request) {
+	t.Helper()
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile(%s) err = %v", req.NamespacedName, err)
+	}
+}
+
+func assertReadyFalse(t *testing.T, key types.NamespacedName, wantReason string) {
+	t.Helper()
+	var nsec v1alpha1.NexusSecret
+	mustGet(t, key, &nsec)
+	cond := meta.FindStatusCondition(nsec.Status.Conditions, v1alpha1.ConditionReady)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != wantReason {
+		t.Fatalf("expected Ready=False (%s), got %+v", wantReason, cond)
+	}
+}
+
+func newLifecycleTestServer(failUpstream *atomic.Bool, payloadVersion *atomic.Int32, b64File string) *httptest.Server {
+	return httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/auth/token-exchange" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"session_token": "wif-session-1", "expires_in": 600})
+			return
+		}
+		if r.URL.Path != "/v1/sync" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if failUpstream.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		v := payloadVersion.Load()
+		etag := fmt.Sprintf(`"v%d"`, v)
+		if r.Header.Get("If-None-Match") == etag {
+			w.Header().Set("ETag", etag)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", etag)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"synced_at":    "2026-12-20T10:00:00Z",
+			"key_type":     "wif",
+			"service_kind": "backend",
+			"secrets": map[string]any{
+				"DB_PASS": map[string]any{"value": fmt.Sprintf("pass-v%d", v), "version": v, "type": "opaque", "source": "service"},
+				"TLS_CERT": map[string]any{
+					"value":    b64File,
+					"version":  1,
+					"type":     "file",
+					"source":   "service",
+					"metadata": map[string]any{"encoding": "base64", "filename": "tls.crt"},
+				},
+			},
+			"configs": map[string]any{
+				"LOG_LEVEL": map[string]any{"value": "info", "source": "service"},
+				"MAX_CONN":  map[string]any{"value": 9007199254740993123, "source": "service"},
+			},
+		})
+	}))
+}
+
 func TestNexusSecretReconciler_FullLifecycleRolloutAndFailSafe(t *testing.T) {
-	ctx := context.Background()
 	ns := createTestNamespace(t, "nsec-life")
 
 	var failUpstream atomic.Bool
@@ -117,120 +193,50 @@ func TestNexusSecretReconciler_FullLifecycleRolloutAndFailSafe(t *testing.T) {
 	rawFile := []byte("-----BEGIN CERT-----\nABC\n-----END CERT-----\n")
 	b64File := base64.StdEncoding.EncodeToString(rawFile)
 
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/auth/token-exchange":
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"session_token": "wif-session-1",
-				"expires_in":    600,
-			})
-		case "/v1/sync":
-			if failUpstream.Load() {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
-			}
-			v := payloadVersion.Load()
-			etag := fmt.Sprintf(`"v%d"`, v)
-			if r.Header.Get("If-None-Match") == etag {
-				w.Header().Set("ETag", etag)
-				w.WriteHeader(http.StatusNotModified)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("ETag", etag)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"synced_at":    "2026-12-20T10:00:00Z",
-				"key_type":     "wif",
-				"service_kind": "backend",
-				"secrets": map[string]any{
-					"DB_PASS": map[string]any{
-						"value":   fmt.Sprintf("pass-v%d", v),
-						"version": v,
-						"type":    "opaque",
-						"source":  "service",
-					},
-					"TLS_CERT": map[string]any{
-						"value":    b64File,
-						"version":  1,
-						"type":     "file",
-						"source":   "service",
-						"metadata": map[string]any{"encoding": "base64", "filename": "tls.crt"},
-					},
-				},
-				"configs": map[string]any{
-					"LOG_LEVEL": map[string]any{"value": "info", "source": "service"},
-					"MAX_CONN":  map[string]any{"value": 9007199254740993123, "source": "service"},
-				},
-			})
-		}
-	}))
+	srv := newLifecycleTestServer(&failUpstream, &payloadVersion, b64File)
 	defer srv.Close()
 
-	// Create shared NexusConnection and a Deployment for rollout testing.
-	conn := &v1alpha1.NexusConnection{
+	mustCreate(t, &v1alpha1.NexusConnection{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "shared-conn"},
 		Spec: v1alpha1.NexusConnectionSpec{
 			Endpoint: srv.URL,
-			Auth: v1alpha1.AuthSpec{
-				WIF: &v1alpha1.WIFAuthSpec{
-					ServiceAccountRef: v1alpha1.ServiceAccountRef{Name: "app-sa"},
-				},
-			},
+			Auth:     v1alpha1.AuthSpec{WIF: &v1alpha1.WIFAuthSpec{ServiceAccountRef: v1alpha1.ServiceAccountRef{Name: "app-sa"}}},
 		},
-	}
-	if err := testClient.Create(ctx, conn); err != nil {
-		t.Fatalf("creating NexusConnection: %v", err)
-	}
+	})
 
 	replicas := int32(1)
-	dep := &appsv1.Deployment{
+	mustCreate(t, &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "api-deploy"},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: &replicas,
 			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "api"}},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: "api", Image: "nginx:1.27"}},
-				},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "api", Image: "nginx:1.27"}}},
 			},
 		},
-	}
-	if err := testClient.Create(ctx, dep); err != nil {
-		t.Fatalf("creating Deployment: %v", err)
-	}
+	})
 
 	sseFalse := false
-	nsec := &v1alpha1.NexusSecret{
+	mustCreate(t, &v1alpha1.NexusSecret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "app-sync"},
 		Spec: v1alpha1.NexusSecretSpec{
-			ConnectionRef: &v1alpha1.ConnectionRef{Name: "shared-conn"},
-			SSEEnabled:    &sseFalse,
-			TargetSecret: &v1alpha1.TargetSecretSpec{
-				Name: "app-secrets",
-			},
-			TargetConfigMap: &v1alpha1.TargetConfigMapSpec{
-				Name: "app-config",
-			},
+			ConnectionRef:   &v1alpha1.ConnectionRef{Name: "shared-conn"},
+			SSEEnabled:      &sseFalse,
+			TargetSecret:    &v1alpha1.TargetSecretSpec{Name: "app-secrets"},
+			TargetConfigMap: &v1alpha1.TargetConfigMapSpec{Name: "app-config"},
 			Rollout: &v1alpha1.RolloutSpec{
-				Enabled: true,
-				Workloads: []v1alpha1.RolloutWorkloadRef{
-					{Kind: "Deployment", Name: "api-deploy"},
-				},
+				Enabled:   true,
+				Workloads: []v1alpha1.RolloutWorkloadRef{{Kind: "Deployment", Name: "api-deploy"}},
 			},
 		},
-	}
-	if err := testClient.Create(ctx, nsec); err != nil {
-		t.Fatalf("creating NexusSecret: %v", err)
-	}
+	})
 
 	requester := &stubTokenRequester{}
-	recorder := record.NewFakeRecorder(16)
 	reconciler := &controller.NexusSecretReconciler{
 		Client:         testClient,
 		Scheme:         testScheme,
-		Recorder:       recorder,
+		Recorder:       record.NewFakeRecorder(16),
 		NexusClient:    nexusclient.NewClientWithTransport(nexusclient.NewEndpointValidator([]string{"127.0.0.1"}), srv.Client().Transport),
 		TokenRequester: requester,
 		WIFAudience:    "westyx-nexus",
@@ -238,147 +244,97 @@ func TestNexusSecretReconciler_FullLifecycleRolloutAndFailSafe(t *testing.T) {
 	}
 
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: "app-sync"}}
-	if _, err := reconciler.Reconcile(ctx, req); err != nil {
-		t.Fatalf("first Reconcile err = %v", err)
-	}
+	mustReconcile(t, reconciler, req)
 
-	// Verify Secret created with base64-decoded file and ConfigMap with lossless int.
 	var targetSec corev1.Secret
-	if err := testClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "app-secrets"}, &targetSec); err != nil {
-		t.Fatalf("getting target Secret: %v", err)
-	}
-	if string(targetSec.Data["DB_PASS"]) != "pass-v1" {
-		t.Fatalf("DB_PASS = %q, want pass-v1", targetSec.Data["DB_PASS"])
-	}
-	if string(targetSec.Data["TLS_CERT"]) != string(rawFile) {
-		t.Fatalf("TLS_CERT decoded mismatch")
+	mustGet(t, types.NamespacedName{Namespace: ns, Name: "app-secrets"}, &targetSec)
+	if string(targetSec.Data["DB_PASS"]) != "pass-v1" || string(targetSec.Data["TLS_CERT"]) != string(rawFile) {
+		t.Fatalf("unexpected Secret data after first sync")
 	}
 	if requester.lastAudience != "westyx-nexus" {
 		t.Fatalf("WIF audience = %q, want westyx-nexus", requester.lastAudience)
 	}
 
 	var targetCM corev1.ConfigMap
-	if err := testClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "app-config"}, &targetCM); err != nil {
-		t.Fatalf("getting target ConfigMap: %v", err)
-	}
+	mustGet(t, types.NamespacedName{Namespace: ns, Name: "app-config"}, &targetCM)
 	if targetCM.Data["LOG_LEVEL"] != "info" || targetCM.Data["MAX_CONN"] != "9007199254740993123" {
 		t.Fatalf("unexpected ConfigMap data: %+v", targetCM.Data)
 	}
 
-	// Verify Deployment received sync-hash annotation.
 	var depAfterFirst appsv1.Deployment
-	if err := testClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "api-deploy"}, &depAfterFirst); err != nil {
-		t.Fatalf("getting Deployment: %v", err)
-	}
+	mustGet(t, types.NamespacedName{Namespace: ns, Name: "api-deploy"}, &depAfterFirst)
 	firstHash := depAfterFirst.Spec.Template.Annotations[v1alpha1.SyncHashAnnotation]
 	if firstHash == "" {
 		t.Fatalf("expected non-empty sync-hash annotation on Deployment")
 	}
-	firstDepRV := depAfterFirst.ResourceVersion
 
-	// Second reconcile with unchanged content (304): NO Deployment patch.
-	if _, err := reconciler.Reconcile(ctx, req); err != nil {
-		t.Fatalf("second Reconcile err = %v", err)
-	}
+	// Second reconcile (304): NO Deployment patch.
+	mustReconcile(t, reconciler, req)
 	var depAfterSecond appsv1.Deployment
-	if err := testClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "api-deploy"}, &depAfterSecond); err != nil {
-		t.Fatalf("getting Deployment after second reconcile: %v", err)
-	}
-	if depAfterSecond.ResourceVersion != firstDepRV {
-		t.Fatalf("Deployment was patched when content hash did not change (RV %s -> %s)", firstDepRV, depAfterSecond.ResourceVersion)
+	mustGet(t, types.NamespacedName{Namespace: ns, Name: "api-deploy"}, &depAfterSecond)
+	if depAfterSecond.ResourceVersion != depAfterFirst.ResourceVersion {
+		t.Fatalf("Deployment patched when content hash did not change")
 	}
 
 	// Third reconcile with updated secret value: Deployment hash updates.
 	payloadVersion.Store(2)
-	if _, err := reconciler.Reconcile(ctx, req); err != nil {
-		t.Fatalf("third Reconcile err = %v", err)
-	}
+	mustReconcile(t, reconciler, req)
 	var depAfterThird appsv1.Deployment
-	if err := testClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "api-deploy"}, &depAfterThird); err != nil {
-		t.Fatalf("getting Deployment after third reconcile: %v", err)
-	}
+	mustGet(t, types.NamespacedName{Namespace: ns, Name: "api-deploy"}, &depAfterThird)
 	if depAfterThird.Spec.Template.Annotations[v1alpha1.SyncHashAnnotation] == firstHash {
 		t.Fatalf("expected sync-hash to change after secret update")
 	}
 
-	// Fourth reconcile with upstream 503: fail-safe preserves existing Secret & ConfigMap, sets Ready=False.
+	// Fourth reconcile with upstream 503: fail-safe preserves existing Secret & sets Ready=False.
 	failUpstream.Store(true)
-	if _, err := reconciler.Reconcile(ctx, req); err != nil {
-		t.Fatalf("fourth Reconcile err = %v", err)
-	}
+	mustReconcile(t, reconciler, req)
 	var secAfterFail corev1.Secret
-	if err := testClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "app-secrets"}, &secAfterFail); err != nil {
-		t.Fatalf("target Secret disappeared after upstream 503: %v", err)
-	}
+	mustGet(t, types.NamespacedName{Namespace: ns, Name: "app-secrets"}, &secAfterFail)
 	if string(secAfterFail.Data["DB_PASS"]) != "pass-v2" {
 		t.Fatalf("target Secret mutated on 503: got %q, want pass-v2", secAfterFail.Data["DB_PASS"])
 	}
-	var updatedNSec v1alpha1.NexusSecret
-	if err := testClient.Get(ctx, req.NamespacedName, &updatedNSec); err != nil {
-		t.Fatalf("getting NexusSecret status: %v", err)
-	}
-	readyCond := meta.FindStatusCondition(updatedNSec.Status.Conditions, v1alpha1.ConditionReady)
-	if readyCond == nil || readyCond.Status != metav1.ConditionFalse || readyCond.Reason != v1alpha1.ReasonSyncError {
-		t.Fatalf("unexpected Ready condition on 503: %+v", readyCond)
-	}
+	assertReadyFalse(t, req.NamespacedName, v1alpha1.ReasonSyncError)
 }
 
 func TestNexusSecretReconciler_TargetOwnershipConflictAndSecurityGuards(t *testing.T) {
-	ctx := context.Background()
 	ns := createTestNamespace(t, "nsec-sec")
 
 	var outboundCalls atomic.Int32
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		outboundCalls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"synced_at":    "2026-12-20T10:00:00Z",
 			"key_type":     "sk",
 			"service_kind": "backend",
-			"secrets": map[string]any{
-				"K": map[string]any{"value": "new-val", "version": 1, "type": "opaque", "source": "service"},
-			},
+			"secrets":      map[string]any{"K": map[string]any{"value": "new-val", "version": 1, "type": "opaque", "source": "service"}},
 		})
 	}))
 	defer srv.Close()
 
-	// 1. Pre-existing unmanaged Secret must NEVER be overwritten.
-	foreignSecret := &corev1.Secret{
+	mustCreate(t, &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "existing-tls"},
 		Data:       map[string][]byte{"tls.key": []byte("precious-key")},
-	}
-	if err := testClient.Create(ctx, foreignSecret); err != nil {
-		t.Fatalf("creating foreign secret: %v", err)
-	}
-
-	// Valid opt-in API key secret.
-	validKeySec := &corev1.Secret{
+	})
+	mustCreate(t, &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: ns,
 			Name:      "nexus-apikey",
 			Labels:    map[string]string{v1alpha1.APIKeySecretTypeLabel: v1alpha1.APIKeySecretTypeValue},
 		},
 		Data: map[string][]byte{"api-key": []byte("wxs_valid_123")},
-	}
-	if err := testClient.Create(ctx, validKeySec); err != nil {
-		t.Fatalf("creating valid api key secret: %v", err)
-	}
+	})
 
 	sseFalse := false
-	conflictNSec := &v1alpha1.NexusSecret{
+	mustCreate(t, &v1alpha1.NexusSecret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "conflict-sync"},
 		Spec: v1alpha1.NexusSecretSpec{
-			Endpoint: srv.URL,
-			Auth: &v1alpha1.AuthSpec{
-				APIKeySecretRef: &v1alpha1.APIKeySecretRef{Name: "nexus-apikey", Key: "api-key"},
-			},
+			Endpoint:     srv.URL,
+			Auth:         &v1alpha1.AuthSpec{APIKeySecretRef: &v1alpha1.APIKeySecretRef{Name: "nexus-apikey", Key: "api-key"}},
 			SSEEnabled:   &sseFalse,
 			TargetSecret: &v1alpha1.TargetSecretSpec{Name: "existing-tls"},
 		},
-	}
-	if err := testClient.Create(ctx, conflictNSec); err != nil {
-		t.Fatalf("creating conflict NexusSecret: %v", err)
-	}
+	})
 
 	reconciler := &controller.NexusSecretReconciler{
 		Client:      testClient,
@@ -387,125 +343,71 @@ func TestNexusSecretReconciler_TargetOwnershipConflictAndSecurityGuards(t *testi
 		NexusClient: nexusclient.NewClientWithTransport(nexusclient.NewEndpointValidator([]string{"127.0.0.1"}), srv.Client().Transport),
 	}
 
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: "conflict-sync"}}
-	if _, err := reconciler.Reconcile(ctx, req); err != nil {
-		t.Fatalf("conflict Reconcile err = %v", err)
-	}
-
+	conflictKey := types.NamespacedName{Namespace: ns, Name: "conflict-sync"}
+	mustReconcile(t, reconciler, ctrl.Request{NamespacedName: conflictKey})
 	var checkForeign corev1.Secret
-	if err := testClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "existing-tls"}, &checkForeign); err != nil {
-		t.Fatalf("getting foreign secret: %v", err)
-	}
+	mustGet(t, types.NamespacedName{Namespace: ns, Name: "existing-tls"}, &checkForeign)
 	if string(checkForeign.Data["tls.key"]) != "precious-key" {
 		t.Fatalf("foreign Secret was overwritten!")
 	}
-	var updatedConflict v1alpha1.NexusSecret
-	if err := testClient.Get(ctx, req.NamespacedName, &updatedConflict); err != nil {
-		t.Fatalf("getting conflict NexusSecret: %v", err)
-	}
-	cond := meta.FindStatusCondition(updatedConflict.Status.Conditions, v1alpha1.ConditionReady)
-	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != v1alpha1.ReasonTargetOwnershipConflict {
-		t.Fatalf("expected TargetOwnershipConflict condition, got %+v", cond)
-	}
+	assertReadyFalse(t, conflictKey, v1alpha1.ReasonTargetOwnershipConflict)
 
-	// 2. Unlabeled API key Secret MUST be rejected BEFORE any outbound HTTP request.
+	// Unlabeled API key Secret MUST be rejected BEFORE any outbound HTTP request.
 	outboundCalls.Store(0)
-	unlabeledSec := &corev1.Secret{
+	mustCreate(t, &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "unlabeled-key"},
 		Data:       map[string][]byte{"api-key": []byte("wxs_should_not_send")},
-	}
-	if err := testClient.Create(ctx, unlabeledSec); err != nil {
-		t.Fatalf("creating unlabeled secret: %v", err)
-	}
-	unlabeledNSec := &v1alpha1.NexusSecret{
+	})
+	mustCreate(t, &v1alpha1.NexusSecret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "unlabeled-sync"},
 		Spec: v1alpha1.NexusSecretSpec{
-			Endpoint: srv.URL,
-			Auth: &v1alpha1.AuthSpec{
-				APIKeySecretRef: &v1alpha1.APIKeySecretRef{Name: "unlabeled-key", Key: "api-key"},
-			},
+			Endpoint:     srv.URL,
+			Auth:         &v1alpha1.AuthSpec{APIKeySecretRef: &v1alpha1.APIKeySecretRef{Name: "unlabeled-key", Key: "api-key"}},
 			SSEEnabled:   &sseFalse,
 			TargetSecret: &v1alpha1.TargetSecretSpec{Name: "never-created"},
 		},
-	}
-	if err := testClient.Create(ctx, unlabeledNSec); err != nil {
-		t.Fatalf("creating unlabeled NexusSecret: %v", err)
-	}
-	if _, err := reconciler.Reconcile(ctx, ctrl.Request{
-		NamespacedName: types.NamespacedName{Namespace: ns, Name: "unlabeled-sync"},
-	}); err != nil {
-		t.Fatalf("unlabeled Reconcile err = %v", err)
-	}
+	})
+	mustReconcile(t, reconciler, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: "unlabeled-sync"}})
 	if outboundCalls.Load() != 0 {
 		t.Fatalf("outbound HTTP call made despite missing api-key label")
 	}
 
-	// 3. Disallowed endpoint host rejected BEFORE any outbound HTTP request.
+	// Disallowed endpoint host rejected BEFORE any outbound HTTP request.
 	strictReconciler := &controller.NexusSecretReconciler{
 		Client:      testClient,
 		Scheme:      testScheme,
 		Recorder:    record.NewFakeRecorder(16),
 		NexusClient: nexusclient.NewClient(nexusclient.NewEndpointValidator([]string{"*.westyx.dev"})),
 	}
-	badHostNSec := &v1alpha1.NexusSecret{
+	badHostKey := types.NamespacedName{Namespace: ns, Name: "bad-host-sync"}
+	mustCreate(t, &v1alpha1.NexusSecret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "bad-host-sync"},
 		Spec: v1alpha1.NexusSecretSpec{
-			Endpoint: "https://evil.example.com",
-			Auth: &v1alpha1.AuthSpec{
-				APIKeySecretRef: &v1alpha1.APIKeySecretRef{Name: "nexus-apikey", Key: "api-key"},
-			},
+			Endpoint:     "https://evil.example.com",
+			Auth:         &v1alpha1.AuthSpec{APIKeySecretRef: &v1alpha1.APIKeySecretRef{Name: "nexus-apikey", Key: "api-key"}},
 			SSEEnabled:   &sseFalse,
 			TargetSecret: &v1alpha1.TargetSecretSpec{Name: "never-created-2"},
 		},
-	}
-	if err := testClient.Create(ctx, badHostNSec); err != nil {
-		t.Fatalf("creating bad-host NexusSecret: %v", err)
-	}
-	if _, err := strictReconciler.Reconcile(ctx, ctrl.Request{
-		NamespacedName: types.NamespacedName{Namespace: ns, Name: "bad-host-sync"},
-	}); err != nil {
-		t.Fatalf("bad-host Reconcile err = %v", err)
-	}
-	var updatedBadHost v1alpha1.NexusSecret
-	if err := testClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "bad-host-sync"}, &updatedBadHost); err != nil {
-		t.Fatalf("getting bad-host NexusSecret: %v", err)
-	}
-	badCond := meta.FindStatusCondition(updatedBadHost.Status.Conditions, v1alpha1.ConditionReady)
-	if badCond == nil || badCond.Status != metav1.ConditionFalse || badCond.Reason != v1alpha1.ReasonEndpointNotAllowed {
-		t.Fatalf("expected EndpointNotAllowed condition, got %+v", badCond)
-	}
+	})
+	mustReconcile(t, strictReconciler, ctrl.Request{NamespacedName: badHostKey})
+	assertReadyFalse(t, badHostKey, v1alpha1.ReasonEndpointNotAllowed)
 
-	// 4. Reserved kubernetes.io/* annotation on targetSecret MUST be rejected.
-	reservedNSec := &v1alpha1.NexusSecret{
+	// Reserved kubernetes.io/* annotation on targetSecret MUST be rejected.
+	reservedKey := types.NamespacedName{Namespace: ns, Name: "reserved-annot-sync"}
+	mustCreate(t, &v1alpha1.NexusSecret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "reserved-annot-sync"},
 		Spec: v1alpha1.NexusSecretSpec{
-			Endpoint: srv.URL,
-			Auth: &v1alpha1.AuthSpec{
-				APIKeySecretRef: &v1alpha1.APIKeySecretRef{Name: "nexus-apikey", Key: "api-key"},
-			},
+			Endpoint:   srv.URL,
+			Auth:       &v1alpha1.AuthSpec{APIKeySecretRef: &v1alpha1.APIKeySecretRef{Name: "nexus-apikey", Key: "api-key"}},
 			SSEEnabled: &sseFalse,
 			TargetSecret: &v1alpha1.TargetSecretSpec{
 				Name:        "sa-token-attempt",
 				Annotations: map[string]string{"kubernetes.io/service-account.name": "default"},
 			},
 		},
-	}
-	if err := testClient.Create(ctx, reservedNSec); err != nil {
-		t.Fatalf("creating reserved-annot NexusSecret: %v", err)
-	}
-	if _, err := reconciler.Reconcile(ctx, ctrl.Request{
-		NamespacedName: types.NamespacedName{Namespace: ns, Name: "reserved-annot-sync"},
-	}); err != nil {
-		t.Fatalf("reserved-annot Reconcile err = %v", err)
-	}
-	var updatedReserved v1alpha1.NexusSecret
-	if err := testClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "reserved-annot-sync"}, &updatedReserved); err != nil {
-		t.Fatalf("getting reserved-annot NexusSecret: %v", err)
-	}
-	resCond := meta.FindStatusCondition(updatedReserved.Status.Conditions, v1alpha1.ConditionReady)
-	if resCond == nil || resCond.Status != metav1.ConditionFalse || resCond.Reason != v1alpha1.ReasonInvalidConfig {
-		t.Fatalf("expected InvalidConfig for reserved annotation, got %+v", resCond)
-	}
+	})
+	mustReconcile(t, reconciler, ctrl.Request{NamespacedName: reservedKey})
+	assertReadyFalse(t, reservedKey, v1alpha1.ReasonInvalidConfig)
 }
 
 func TestNexusConnectionReconciler_MintsAndRotatesESOBridgeToken(t *testing.T) {

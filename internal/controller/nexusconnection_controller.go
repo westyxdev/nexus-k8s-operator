@@ -70,110 +70,139 @@ func (r *NexusConnectionReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 
 	if conn.Spec.ESOBridge == nil || len(conn.Spec.ESOBridge.AllowedCallers) == 0 {
-		conn.Status.MintedCallers = 0
-		conn.Status.ObservedGeneration = conn.Generation
-		meta.SetStatusCondition(&conn.Status.Conditions, metav1.Condition{
-			Type:               v1alpha1.ConditionReady,
-			Status:             metav1.ConditionTrue,
-			ObservedGeneration: conn.Generation,
-			Reason:             v1alpha1.ReasonSynced,
-			Message:            "NexusConnection valid",
-		})
-		if err := r.Status().Update(ctx, &conn); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{}, nil
+		return r.markValidWithoutBridge(ctx, &conn)
 	}
 
-	seenSecrets := make(map[string]struct{}, len(conn.Spec.ESOBridge.AllowedCallers))
-	for _, caller := range conn.Spec.ESOBridge.AllowedCallers {
-		if _, dup := seenSecrets[caller.TokenSecretName]; dup {
-			return r.setFailed(
-				ctx,
-				&conn,
-				v1alpha1.ReasonInvalidConfig,
-				fmt.Sprintf("duplicate esoBridge.allowedCallers tokenSecretName %q", caller.TokenSecretName),
-			)
-		}
-		seenSecrets[caller.TokenSecretName] = struct{}{}
+	if err := validateUniqueCallerSecrets(conn.Spec.ESOBridge.AllowedCallers); err != nil {
+		return r.setFailed(ctx, &conn, v1alpha1.ReasonInvalidConfig, err.Error())
 	}
 
-	ttl := r.BridgeTokenTTL
-	if ttl <= 0 {
-		ttl = DefaultBridgeTokenTTL
+	return r.reconcileBridgeCallers(ctx, &conn)
+}
+
+func (r *NexusConnectionReconciler) markValidWithoutBridge(
+	ctx context.Context,
+	conn *v1alpha1.NexusConnection,
+) (ctrl.Result, error) {
+	conn.Status.MintedCallers = 0
+	conn.Status.ObservedGeneration = conn.Generation
+	meta.SetStatusCondition(&conn.Status.Conditions, metav1.Condition{
+		Type:               v1alpha1.ConditionReady,
+		Status:             metav1.ConditionTrue,
+		ObservedGeneration: conn.Generation,
+		Reason:             v1alpha1.ReasonSynced,
+		Message:            "NexusConnection valid",
+	})
+	if err := r.Status().Update(ctx, conn); err != nil {
+		return ctrl.Result{}, err
 	}
+	return ctrl.Result{}, nil
+}
+
+func validateUniqueCallerSecrets(callers []v1alpha1.ESOBridgeCaller) error {
+	seen := make(map[string]struct{}, len(callers))
+	for _, caller := range callers {
+		if _, dup := seen[caller.TokenSecretName]; dup {
+			return fmt.Errorf("duplicate esoBridge.allowedCallers tokenSecretName %q", caller.TokenSecretName)
+		}
+		seen[caller.TokenSecretName] = struct{}{}
+	}
+	return nil
+}
+
+func (r *NexusConnectionReconciler) reconcileBridgeCallers(
+	ctx context.Context,
+	conn *v1alpha1.NexusConnection,
+) (ctrl.Result, error) {
+	ttl := r.effectiveBridgeTTL()
 	halfTTL := ttl / 2
-	aud := r.BridgeAudience
-	if aud == "" {
-		aud = "nexus-eso-bridge"
-	}
-	expSeconds := int64(ttl.Seconds())
-	if expSeconds < 600 {
-		// Kubernetes TokenRequest minimum expirationSeconds is 600s in production clusters.
-		expSeconds = 600
-	}
-
+	aud := r.effectiveBridgeAudience()
+	expSeconds := max(int64(ttl.Seconds()), int64(600))
 	now := r.now()
+
 	nextRequeue := halfTTL
 	minted := int32(0)
 
 	for _, caller := range conn.Spec.ESOBridge.AllowedCallers {
-		remaining, needsMint, err := r.checkTokenFreshness(ctx, &conn, caller.TokenSecretName, now, halfTTL)
+		remaining, reason, err := r.reconcileSingleCaller(ctx, conn, caller, aud, expSeconds, now, halfTTL)
 		if err != nil {
-			return r.setFailed(ctx, &conn, v1alpha1.ReasonTargetOwnershipConflict, err.Error())
+			return r.setFailed(ctx, conn, reason, err.Error())
 		}
-
-		if needsMint {
-			token, err := r.TokenRequester.RequestToken(
-				ctx,
-				conn.Namespace,
-				caller.ServiceAccountName,
-				aud,
-				expSeconds,
-			)
-			if err != nil {
-				return r.setFailed(
-					ctx,
-					&conn,
-					v1alpha1.ReasonSyncError,
-					fmt.Sprintf("minting ESO bridge token for SA %q: %v", caller.ServiceAccountName, err),
-				)
-			}
-
-			if err := r.upsertCallerTokenSecret(ctx, &conn, caller.TokenSecretName, token, now); err != nil {
-				return r.setFailed(ctx, &conn, v1alpha1.ReasonTargetOwnershipConflict, err.Error())
-			}
-			remaining = halfTTL
-		}
-
 		if remaining < nextRequeue {
 			nextRequeue = remaining
 		}
 		minted++
 	}
 
-	if nextRequeue < time.Second {
-		nextRequeue = time.Second
+	nextRequeue = max(nextRequeue, time.Second)
+	if err := r.updateReadyStatusIfNeeded(ctx, conn, minted); err != nil {
+		return ctrl.Result{}, err
 	}
-
-	if conn.Status.MintedCallers != minted ||
-		conn.Status.ObservedGeneration != conn.Generation ||
-		!meta.IsStatusConditionTrue(conn.Status.Conditions, v1alpha1.ConditionReady) {
-		conn.Status.MintedCallers = minted
-		conn.Status.ObservedGeneration = conn.Generation
-		meta.SetStatusCondition(&conn.Status.Conditions, metav1.Condition{
-			Type:               v1alpha1.ConditionReady,
-			Status:             metav1.ConditionTrue,
-			ObservedGeneration: conn.Generation,
-			Reason:             v1alpha1.ReasonSynced,
-			Message:            fmt.Sprintf("Minted %d ESO bridge caller token(s)", minted),
-		})
-		if err := r.Status().Update(ctx, &conn); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-
 	return ctrl.Result{RequeueAfter: nextRequeue}, nil
+}
+
+func (r *NexusConnectionReconciler) reconcileSingleCaller(
+	ctx context.Context,
+	conn *v1alpha1.NexusConnection,
+	caller v1alpha1.ESOBridgeCaller,
+	aud string,
+	expSeconds int64,
+	now time.Time,
+	halfTTL time.Duration,
+) (time.Duration, string, error) {
+	remaining, needsMint, err := r.checkTokenFreshness(ctx, conn, caller.TokenSecretName, now, halfTTL)
+	if err != nil {
+		return 0, v1alpha1.ReasonTargetOwnershipConflict, err
+	}
+	if !needsMint {
+		return remaining, "", nil
+	}
+
+	token, err := r.TokenRequester.RequestToken(ctx, conn.Namespace, caller.ServiceAccountName, aud, expSeconds)
+	if err != nil {
+		return 0, v1alpha1.ReasonSyncError, fmt.Errorf("minting ESO bridge token for SA %q: %w", caller.ServiceAccountName, err)
+	}
+	if err := r.upsertCallerTokenSecret(ctx, conn, caller.TokenSecretName, token, now); err != nil {
+		return 0, v1alpha1.ReasonTargetOwnershipConflict, err
+	}
+	return halfTTL, "", nil
+}
+
+func (r *NexusConnectionReconciler) updateReadyStatusIfNeeded(
+	ctx context.Context,
+	conn *v1alpha1.NexusConnection,
+	minted int32,
+) error {
+	unchanged := conn.Status.MintedCallers == minted &&
+		conn.Status.ObservedGeneration == conn.Generation &&
+		meta.IsStatusConditionTrue(conn.Status.Conditions, v1alpha1.ConditionReady)
+	if unchanged {
+		return nil
+	}
+	conn.Status.MintedCallers = minted
+	conn.Status.ObservedGeneration = conn.Generation
+	meta.SetStatusCondition(&conn.Status.Conditions, metav1.Condition{
+		Type:               v1alpha1.ConditionReady,
+		Status:             metav1.ConditionTrue,
+		ObservedGeneration: conn.Generation,
+		Reason:             v1alpha1.ReasonSynced,
+		Message:            fmt.Sprintf("Minted %d ESO bridge caller token(s)", minted),
+	})
+	return r.Status().Update(ctx, conn)
+}
+
+func (r *NexusConnectionReconciler) effectiveBridgeTTL() time.Duration {
+	if r.BridgeTokenTTL <= 0 {
+		return DefaultBridgeTokenTTL
+	}
+	return r.BridgeTokenTTL
+}
+
+func (r *NexusConnectionReconciler) effectiveBridgeAudience() string {
+	if r.BridgeAudience == "" {
+		return "nexus-eso-bridge"
+	}
+	return r.BridgeAudience
 }
 
 // SetupWithManager registers the NexusConnectionReconciler with the manager.

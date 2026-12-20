@@ -56,7 +56,6 @@ type NexusSecretReconciler struct {
 
 // Reconcile synchronizes a NexusSecret with Nexus and updates target K8s resources safely.
 func (r *NexusSecretReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	logger := log.FromContext(ctx)
 	start := time.Now()
 
 	var nsSecret v1alpha1.NexusSecret
@@ -72,151 +71,173 @@ func (r *NexusSecretReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	refreshInterval := effectiveRefreshInterval(nsSecret.Spec.RefreshInterval)
 
-	if nsSecret.Spec.TargetSecret == nil && nsSecret.Spec.TargetConfigMap == nil {
-		return r.failConfig(
-			ctx,
-			&nsSecret,
-			v1alpha1.ReasonInvalidConfig,
-			"at least one of targetSecret or targetConfigMap must be specified",
-			refreshInterval,
-		)
+	if reason, err := r.validateSpec(&nsSecret); err != nil {
+		return r.failConfig(ctx, &nsSecret, reason, err.Error(), refreshInterval)
 	}
 
-	if err := validateTargetSpecs(&nsSecret); err != nil {
-		return r.failConfig(ctx, &nsSecret, v1alpha1.ReasonInvalidConfig, err.Error(), refreshInterval)
-	}
-
-	if nsSecret.Spec.Rollout != nil && nsSecret.Spec.Rollout.Enabled && !r.AllowRollout {
-		return r.failConfig(
-			ctx,
-			&nsSecret,
-			v1alpha1.ReasonInvalidConfig,
-			"rollout is disabled in operator configuration (--enable-rollout=false)",
-			refreshInterval,
-		)
-	}
-
-	endpoint, authSpec, err := r.resolveConnection(ctx, &nsSecret)
+	normalizedEndpoint, creds, credSig, reason, err := r.resolveEndpointAndCreds(ctx, &nsSecret)
 	if err != nil {
-		return r.failConfig(ctx, &nsSecret, v1alpha1.ReasonInvalidConfig, err.Error(), refreshInterval)
-	}
-
-	normalizedEndpoint, err := r.NexusClient.ValidateEndpoint(endpoint)
-	if err != nil {
-		return r.failConfig(ctx, &nsSecret, v1alpha1.ReasonEndpointNotAllowed, err.Error(), refreshInterval)
-	}
-
-	creds, credSig, err := r.resolveCredentials(ctx, nsSecret.Namespace, normalizedEndpoint, authSpec)
-	if err != nil {
-		return r.failConfig(ctx, &nsSecret, v1alpha1.ReasonInvalidConfig, err.Error(), refreshInterval)
+		return r.failConfig(ctx, &nsSecret, reason, err.Error(), refreshInterval)
 	}
 
 	sseEnabled := nsSecret.Spec.SSEEnabled == nil || *nsSecret.Spec.SSEEnabled
-	if r.StreamManager != nil {
-		if sseEnabled {
-			r.StreamManager.Ensure(req.NamespacedName, normalizedEndpoint+"|"+credSig, normalizedEndpoint, creds)
-		} else {
-			r.StreamManager.Stop(req.NamespacedName)
-		}
-	}
+	r.syncStreamSubscription(req.NamespacedName, sseEnabled, normalizedEndpoint, credSig, creds)
 
-	// Only send If-None-Match when the spec generation has not changed and all targets exist and are owned.
-	etagToSend := nsSecret.Status.ETag
-	if etagToSend != "" &&
-		(nsSecret.Status.ObservedGeneration != nsSecret.Generation || !r.targetsExistAndOwned(ctx, &nsSecret)) {
-		etagToSend = ""
-	}
-
+	etagToSend := r.effectiveETag(ctx, &nsSecret)
 	syncRes, err := r.NexusClient.Sync(ctx, normalizedEndpoint, creds, etagToSend)
 	syncDurationSeconds.WithLabelValues(nsSecret.Namespace, nsSecret.Name).Observe(time.Since(start).Seconds())
 	if err != nil {
-		// Fail-safe: never delete or clear existing Secret/ConfigMap on upstream error.
-		logger.Error(err, "Nexus sync failed; preserving last-known-good targets")
-		syncTotal.WithLabelValues(nsSecret.Namespace, nsSecret.Name, "error").Inc()
-		syncErrorsTotal.WithLabelValues(nsSecret.Namespace, nsSecret.Name, v1alpha1.ReasonSyncError).Inc()
-		r.recordEvent(&nsSecret, corev1.EventTypeWarning, v1alpha1.ReasonSyncError, err.Error())
-		r.setStreamCondition(&nsSecret, sseEnabled)
-		meta.SetStatusCondition(&nsSecret.Status.Conditions, metav1.Condition{
-			Type:               v1alpha1.ConditionReady,
-			Status:             metav1.ConditionFalse,
-			ObservedGeneration: nsSecret.Generation,
-			Reason:             v1alpha1.ReasonSyncError,
-			Message:            err.Error(),
-		})
-		nsSecret.Status.ObservedGeneration = nsSecret.Generation
-		_ = r.Status().Update(ctx, &nsSecret)
-		return ctrl.Result{RequeueAfter: refreshInterval}, nil
+		return r.handleSyncError(ctx, &nsSecret, sseEnabled, refreshInterval, err)
 	}
 
-	now := metav1.Now()
 	if syncRes.NotModified {
-		syncTotal.WithLabelValues(nsSecret.Namespace, nsSecret.Name, "not_modified").Inc()
-		nsSecret.Status.LastSyncedAt = &now
-		nsSecret.Status.ObservedGeneration = nsSecret.Generation
-		if syncRes.ETag != "" {
-			nsSecret.Status.ETag = syncRes.ETag
-		}
-		r.setStreamCondition(&nsSecret, sseEnabled)
-		meta.SetStatusCondition(&nsSecret.Status.Conditions, metav1.Condition{
-			Type:               v1alpha1.ConditionReady,
-			Status:             metav1.ConditionTrue,
-			ObservedGeneration: nsSecret.Generation,
-			Reason:             v1alpha1.ReasonSynced,
-			Message:            "Sync up to date (304 Not Modified)",
-		})
-		if err := r.Status().Update(ctx, &nsSecret); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: refreshInterval}, nil
+		return r.handleNotModified(ctx, &nsSecret, syncRes.ETag, sseEnabled, refreshInterval)
 	}
 
+	return r.applySyncResult(ctx, &nsSecret, syncRes, sseEnabled, refreshInterval)
+}
+
+func (r *NexusSecretReconciler) validateSpec(nsSecret *v1alpha1.NexusSecret) (string, error) {
+	if nsSecret.Spec.TargetSecret == nil && nsSecret.Spec.TargetConfigMap == nil {
+		return v1alpha1.ReasonInvalidConfig, errors.New("at least one of targetSecret or targetConfigMap must be specified")
+	}
+	if err := validateTargetSpecs(nsSecret); err != nil {
+		return v1alpha1.ReasonInvalidConfig, err
+	}
+	if nsSecret.Spec.Rollout != nil && nsSecret.Spec.Rollout.Enabled && !r.AllowRollout {
+		return v1alpha1.ReasonInvalidConfig, errors.New("rollout is disabled in operator configuration (--enable-rollout=false)")
+	}
+	return "", nil
+}
+
+func (r *NexusSecretReconciler) resolveEndpointAndCreds(
+	ctx context.Context,
+	nsSecret *v1alpha1.NexusSecret,
+) (string, nexusclient.CredentialProvider, string, string, error) {
+	endpoint, authSpec, err := r.resolveConnection(ctx, nsSecret)
+	if err != nil {
+		return "", nil, "", v1alpha1.ReasonInvalidConfig, err
+	}
+	normalizedEndpoint, err := r.NexusClient.ValidateEndpoint(endpoint)
+	if err != nil {
+		return "", nil, "", v1alpha1.ReasonEndpointNotAllowed, err
+	}
+	creds, credSig, err := r.resolveCredentials(ctx, nsSecret.Namespace, normalizedEndpoint, authSpec)
+	if err != nil {
+		return "", nil, "", v1alpha1.ReasonInvalidConfig, err
+	}
+	return normalizedEndpoint, creds, credSig, "", nil
+}
+
+func (r *NexusSecretReconciler) syncStreamSubscription(
+	key types.NamespacedName,
+	sseEnabled bool,
+	endpoint string,
+	credSig string,
+	creds nexusclient.CredentialProvider,
+) {
+	if r.StreamManager == nil {
+		return
+	}
+	if sseEnabled {
+		r.StreamManager.Ensure(key, endpoint+"|"+credSig, endpoint, creds)
+		return
+	}
+	r.StreamManager.Stop(key)
+}
+
+func (r *NexusSecretReconciler) effectiveETag(ctx context.Context, nsSecret *v1alpha1.NexusSecret) string {
+	etag := nsSecret.Status.ETag
+	if etag == "" {
+		return ""
+	}
+	if nsSecret.Status.ObservedGeneration != nsSecret.Generation || !r.targetsExistAndOwned(ctx, nsSecret) {
+		return ""
+	}
+	return etag
+}
+
+func (r *NexusSecretReconciler) handleSyncError(
+	ctx context.Context,
+	nsSecret *v1alpha1.NexusSecret,
+	sseEnabled bool,
+	refreshInterval time.Duration,
+	syncErr error,
+) (ctrl.Result, error) {
+	// Fail-safe: never delete or clear existing Secret/ConfigMap on upstream error.
+	log.FromContext(ctx).Error(syncErr, "Nexus sync failed; preserving last-known-good targets")
+	syncTotal.WithLabelValues(nsSecret.Namespace, nsSecret.Name, "error").Inc()
+	syncErrorsTotal.WithLabelValues(nsSecret.Namespace, nsSecret.Name, v1alpha1.ReasonSyncError).Inc()
+	r.recordEvent(nsSecret, corev1.EventTypeWarning, v1alpha1.ReasonSyncError, syncErr.Error())
+	r.setStreamCondition(nsSecret, sseEnabled)
+	meta.SetStatusCondition(&nsSecret.Status.Conditions, metav1.Condition{
+		Type:               v1alpha1.ConditionReady,
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: nsSecret.Generation,
+		Reason:             v1alpha1.ReasonSyncError,
+		Message:            syncErr.Error(),
+	})
+	nsSecret.Status.ObservedGeneration = nsSecret.Generation
+	_ = r.Status().Update(ctx, nsSecret)
+	return ctrl.Result{RequeueAfter: refreshInterval}, nil
+}
+
+func (r *NexusSecretReconciler) handleNotModified(
+	ctx context.Context,
+	nsSecret *v1alpha1.NexusSecret,
+	etag string,
+	sseEnabled bool,
+	refreshInterval time.Duration,
+) (ctrl.Result, error) {
+	now := metav1.Now()
+	syncTotal.WithLabelValues(nsSecret.Namespace, nsSecret.Name, "not_modified").Inc()
+	nsSecret.Status.LastSyncedAt = &now
+	nsSecret.Status.ObservedGeneration = nsSecret.Generation
+	if etag != "" {
+		nsSecret.Status.ETag = etag
+	}
+	r.setStreamCondition(nsSecret, sseEnabled)
+	meta.SetStatusCondition(&nsSecret.Status.Conditions, metav1.Condition{
+		Type:               v1alpha1.ConditionReady,
+		Status:             metav1.ConditionTrue,
+		ObservedGeneration: nsSecret.Generation,
+		Reason:             v1alpha1.ReasonSynced,
+		Message:            "Sync up to date (304 Not Modified)",
+	})
+	if err := r.Status().Update(ctx, nsSecret); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: refreshInterval}, nil
+}
+
+func (r *NexusSecretReconciler) applySyncResult(
+	ctx context.Context,
+	nsSecret *v1alpha1.NexusSecret,
+	syncRes *nexusclient.SyncResult,
+	sseEnabled bool,
+	refreshInterval time.Duration,
+) (ctrl.Result, error) {
 	secretData, err := renderSecretData(syncRes.Response, nsSecret.Spec.TargetSecret)
 	if err != nil {
-		return r.failConfig(ctx, &nsSecret, v1alpha1.ReasonSyncError, err.Error(), refreshInterval)
+		return r.failConfig(ctx, nsSecret, v1alpha1.ReasonSyncError, err.Error(), refreshInterval)
 	}
 	configData, err := renderConfigMapData(syncRes.Response, nsSecret.Spec.TargetConfigMap)
 	if err != nil {
-		return r.failConfig(ctx, &nsSecret, v1alpha1.ReasonSyncError, err.Error(), refreshInterval)
+		return r.failConfig(ctx, nsSecret, v1alpha1.ReasonSyncError, err.Error(), refreshInterval)
 	}
 
 	contentHash := computeContentHash(secretData, configData)
-
-	if nsSecret.Spec.TargetSecret != nil {
-		if err := r.reconcileTargetSecret(ctx, &nsSecret, secretData); err != nil {
-			if errors.Is(err, errTargetOwnershipConflict) {
-				return r.failConfig(
-					ctx,
-					&nsSecret,
-					v1alpha1.ReasonTargetOwnershipConflict,
-					err.Error(),
-					refreshInterval,
-				)
-			}
-			return ctrl.Result{}, err
-		}
-	}
-
-	if nsSecret.Spec.TargetConfigMap != nil {
-		if err := r.reconcileTargetConfigMap(ctx, &nsSecret, configData); err != nil {
-			if errors.Is(err, errTargetOwnershipConflict) {
-				return r.failConfig(
-					ctx,
-					&nsSecret,
-					v1alpha1.ReasonTargetOwnershipConflict,
-					err.Error(),
-					refreshInterval,
-				)
-			}
-			return ctrl.Result{}, err
-		}
+	if res, handled, err := r.reconcileTargets(ctx, nsSecret, secretData, configData, refreshInterval); handled || err != nil {
+		return res, err
 	}
 
 	if err := TriggerRollouts(ctx, r.Client, nsSecret.Namespace, nsSecret.Spec.Rollout, contentHash); err != nil {
-		logger.Error(err, "Rollout trigger failed")
-		r.recordEvent(&nsSecret, corev1.EventTypeWarning, "RolloutError", err.Error())
+		log.FromContext(ctx).Error(err, "Rollout trigger failed")
+		r.recordEvent(nsSecret, corev1.EventTypeWarning, "RolloutError", err.Error())
 		return ctrl.Result{}, err
 	}
 
+	now := metav1.Now()
 	syncTotal.WithLabelValues(nsSecret.Namespace, nsSecret.Name, "synced").Inc()
 	nsSecret.Status.LastSyncedAt = &now
 	nsSecret.Status.ETag = syncRes.ETag
@@ -224,7 +245,7 @@ func (r *NexusSecretReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	nsSecret.Status.SyncedConfigCount = int32(len(configData))
 	nsSecret.Status.ContentHash = contentHash
 	nsSecret.Status.ObservedGeneration = nsSecret.Generation
-	r.setStreamCondition(&nsSecret, sseEnabled)
+	r.setStreamCondition(nsSecret, sseEnabled)
 	meta.SetStatusCondition(&nsSecret.Status.Conditions, metav1.Condition{
 		Type:               v1alpha1.ConditionReady,
 		Status:             metav1.ConditionTrue,
@@ -233,10 +254,38 @@ func (r *NexusSecretReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		Message:            fmt.Sprintf("Synced %d secrets and %d configs", len(secretData), len(configData)),
 	})
 
-	if err := r.Status().Update(ctx, &nsSecret); err != nil {
+	if err := r.Status().Update(ctx, nsSecret); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: refreshInterval}, nil
+}
+
+func (r *NexusSecretReconciler) reconcileTargets(
+	ctx context.Context,
+	nsSecret *v1alpha1.NexusSecret,
+	secretData map[string][]byte,
+	configData map[string]string,
+	refreshInterval time.Duration,
+) (ctrl.Result, bool, error) {
+	if nsSecret.Spec.TargetSecret != nil {
+		if err := r.reconcileTargetSecret(ctx, nsSecret, secretData); err != nil {
+			if errors.Is(err, errTargetOwnershipConflict) {
+				res, failErr := r.failConfig(ctx, nsSecret, v1alpha1.ReasonTargetOwnershipConflict, err.Error(), refreshInterval)
+				return res, true, failErr
+			}
+			return ctrl.Result{}, false, err
+		}
+	}
+	if nsSecret.Spec.TargetConfigMap != nil {
+		if err := r.reconcileTargetConfigMap(ctx, nsSecret, configData); err != nil {
+			if errors.Is(err, errTargetOwnershipConflict) {
+				res, failErr := r.failConfig(ctx, nsSecret, v1alpha1.ReasonTargetOwnershipConflict, err.Error(), refreshInterval)
+				return res, true, failErr
+			}
+			return ctrl.Result{}, false, err
+		}
+	}
+	return ctrl.Result{}, false, nil
 }
 
 // SetupWithManager registers the NexusSecretReconciler and watches NexusConnections + SSE events.

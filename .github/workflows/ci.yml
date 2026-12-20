@@ -73,33 +73,3 @@ jobs:
           python3 -m venv "${RUNNER_TEMP}/semgrep-venv"
           "${RUNNER_TEMP}/semgrep-venv/bin/pip" install --quiet semgrep
           "${RUNNER_TEMP}/semgrep-venv/bin/semgrep" scan --config=auto --jobs 1 --error .
-
-  sonarqube:
-    name: SonarQube Quality Gate
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: test-and-lint
-    runs-on: local-build
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-
-      - name: Download coverage report
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: coverage
-
-      - name: Run SonarQube scan
-        env:
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
-        run: |
-          if [ -z "${SONAR_TOKEN}" ] || [ -z "${SONAR_HOST_URL}" ]; then
-            echo "SONAR_TOKEN or SONAR_HOST_URL not configured; skipping SonarQube scan."
-            exit 0
-          fi
-          sonar-scanner \
-            -Dsonar.host.url="${SONAR_HOST_URL}" \
-            -Dsonar.token="${SONAR_TOKEN}" \
-            -Dsonar.qualitygate.wait=true

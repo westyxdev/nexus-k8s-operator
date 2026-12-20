@@ -208,58 +208,70 @@ func TestClient_CheckRedirectNeverForwardsCredentials(t *testing.T) {
 	}
 }
 
+func newWIFSyncTestServer(exchangeCount, syncCount *atomic.Int32) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/auth/token-exchange":
+			handleTestTokenExchange(w, r, exchangeCount)
+		case "/v1/sync":
+			handleTestSync(w, r, syncCount)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+}
+
+func handleTestTokenExchange(w http.ResponseWriter, r *http.Request, exchangeCount *atomic.Int32) {
+	n := exchangeCount.Add(1)
+	var body struct {
+		OIDCToken string `json:"oidc_token"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.OIDCToken == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"session_token": fmt.Sprintf("sess-%d", n),
+		"expires_in":    100,
+	})
+}
+
+func handleTestSync(w http.ResponseWriter, r *http.Request, syncCount *atomic.Int32) {
+	syncCount.Add(1)
+	if r.Header.Get("Authorization") == "" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if r.Header.Get("If-None-Match") == `"etag-v1"` {
+		w.Header().Set("ETag", `"etag-v1"`)
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("ETag", `"etag-v1"`)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"synced_at":    "2026-12-20T10:00:00Z",
+		"key_type":     "wif",
+		"service_kind": "backend",
+		"secrets": map[string]any{
+			"DB_PASS": map[string]any{
+				"value":   "s3cr3t",
+				"version": 1,
+				"type":    "opaque",
+				"source":  "service",
+			},
+		},
+	})
+}
+
 func TestClient_WIFTokenExchangeRefreshAndETag304(t *testing.T) {
 	t.Parallel()
 
 	var exchangeCount atomic.Int32
 	var syncCount atomic.Int32
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/auth/token-exchange":
-			n := exchangeCount.Add(1)
-			var body struct {
-				OIDCToken string `json:"oidc_token"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.OIDCToken == "" {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"session_token": fmt.Sprintf("sess-%d", n),
-				"expires_in":    100,
-			})
-		case "/v1/sync":
-			syncCount.Add(1)
-			if r.Header.Get("Authorization") == "" {
-				w.WriteHeader(http.StatusUnauthorized)
-				return
-			}
-			if r.Header.Get("If-None-Match") == `"etag-v1"` {
-				w.Header().Set("ETag", `"etag-v1"`)
-				w.WriteHeader(http.StatusNotModified)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("ETag", `"etag-v1"`)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"synced_at":    "2026-12-20T10:00:00Z",
-				"key_type":     "wif",
-				"service_kind": "backend",
-				"secrets": map[string]any{
-					"DB_PASS": map[string]any{
-						"value":   "s3cr3t",
-						"version": 1,
-						"type":    "opaque",
-						"source":  "service",
-					},
-				},
-			})
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
+	srv := newWIFSyncTestServer(&exchangeCount, &syncCount)
 	defer srv.Close()
 
 	client := nexusclient.NewClient(nexusclient.NewTestEndpointValidator([]string{"127.0.0.1"}))
