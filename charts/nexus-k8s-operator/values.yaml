@@ -1,0 +1,104 @@
+replicaCount: 1
+
+image:
+  repository: ghcr.io/westyxdev/nexus-k8s-operator
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Execution mode: operator | eso-bridge | all
+mode: operator
+
+# Explicit allowlist of permitted Nexus endpoint host patterns.
+# Add self-hosted Nexus domains explicitly here when running outside westyx.dev.
+allowedEndpointHosts:
+  - "*.westyx.dev"
+
+# Operator-pinned Kubernetes TokenRequest audience for Nexus WIF exchange (never settable from CRs).
+wifAudience: westyx-nexus
+
+rollout:
+  # Grants apps/deployments and apps/statefulsets get+patch RBAC only when enabled.
+  enabled: false
+
+esoBridge:
+  # Enables optional ESO v1 WIF webhook bridge (requires TLS Secret + grants authentication.k8s.io tokenreviews create).
+  enabled: false
+  audience: nexus-eso-bridge
+  port: 9443
+  tlsSecretName: ""
+  cacheTTL: 30s
+  rateLimitRPM: 60
+  rateLimitBurst: 10
+  # Optional namespace labels permitted to reach the bridge TLS port when networkPolicy.enabled=true.
+  ingressNamespaceLabels: {}
+
+leaderElection:
+  enabled: false
+  id: nexus-k8s-operator.westyx.dev
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+metrics:
+  port: 8080
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    labels: {}
+
+healthProbe:
+  port: 8081
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+  seccompProfile:
+    type: RuntimeDefault
+
+networkPolicy:
+  enabled: true
+  dnsNamespaceLabels:
+    kubernetes.io/metadata.name: kube-system
+  # Optional Kubernetes API server control-plane CIDR(s) and port.
+  # Leave cidrs empty to permit port 6443 egress across CNIs (post-DNAT), or pin your control-plane node CIDR(s).
+  apiServer:
+    cidrs: []
+    port: 6443
+  egressHttpsPort: 443
+  metricsIngressNamespaceLabels: {}
+
+pdb:
+  enabled: false
+  minAvailable: 1
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

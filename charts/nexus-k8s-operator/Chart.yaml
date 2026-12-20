@@ -1,0 +1,19 @@
+apiVersion: v2
+name: nexus-k8s-operator
+description: Kubernetes Operator and ESO v1 WIF Bridge for Westyx Nexus
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://westyx.dev
+sources:
+  - https://github.com/westyxdev/nexus-k8s-operator
+keywords:
+  - westyx
+  - nexus
+  - secrets
+  - kubernetes-operator
+  - gitops
+  - external-secrets
+maintainers:
+  - name: Westyx
+    url: https://westyx.dev
