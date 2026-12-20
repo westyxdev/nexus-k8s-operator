@@ -13,8 +13,10 @@ import (
 
 // TriggerRollouts patches same-namespace Deployments and StatefulSets with nexus.westyx.dev/sync-hash
 // only when their current annotation differs from contentHash.
+// Reads use apiReader (uncached) when non-nil to stay within least-privilege get/patch RBAC.
 func TriggerRollouts(
 	ctx context.Context,
+	apiReader client.Reader,
 	c client.Client,
 	namespace string,
 	rollout *v1alpha1.RolloutSpec,
@@ -24,15 +26,34 @@ func TriggerRollouts(
 		return nil
 	}
 
+	reader := apiReader
+	if reader == nil {
+		reader = c
+	}
+
 	for _, ref := range rollout.Workloads {
 		key := types.NamespacedName{Namespace: namespace, Name: ref.Name}
 		switch ref.Kind {
 		case "Deployment":
-			if err := patchDeploymentHash(ctx, c, key, contentHash); err != nil {
+			err := patchDeploymentHash(
+				ctx,
+				reader,
+				c,
+				key,
+				contentHash,
+			)
+			if err != nil {
 				return err
 			}
 		case "StatefulSet":
-			if err := patchStatefulSetHash(ctx, c, key, contentHash); err != nil {
+			err := patchStatefulSetHash(
+				ctx,
+				reader,
+				c,
+				key,
+				contentHash,
+			)
+			if err != nil {
 				return err
 			}
 		default:
@@ -44,12 +65,13 @@ func TriggerRollouts(
 
 func patchDeploymentHash(
 	ctx context.Context,
+	reader client.Reader,
 	c client.Client,
 	key types.NamespacedName,
 	contentHash string,
 ) error {
 	var dep appsv1.Deployment
-	if err := c.Get(ctx, key, &dep); err != nil {
+	if err := reader.Get(ctx, key, &dep); err != nil {
 		return fmt.Errorf("getting Deployment %s/%s: %w", key.Namespace, key.Name, err)
 	}
 	if dep.Spec.Template.Annotations[v1alpha1.SyncHashAnnotation] == contentHash {
@@ -70,12 +92,13 @@ func patchDeploymentHash(
 
 func patchStatefulSetHash(
 	ctx context.Context,
+	reader client.Reader,
 	c client.Client,
 	key types.NamespacedName,
 	contentHash string,
 ) error {
 	var sts appsv1.StatefulSet
-	if err := c.Get(ctx, key, &sts); err != nil {
+	if err := reader.Get(ctx, key, &sts); err != nil {
 		return fmt.Errorf("getting StatefulSet %s/%s: %w", key.Namespace, key.Name, err)
 	}
 	if sts.Spec.Template.Annotations[v1alpha1.SyncHashAnnotation] == contentHash {
