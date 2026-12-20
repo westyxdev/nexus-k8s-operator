@@ -1,0 +1,218 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: nexusconnections.nexus.westyx.dev
+spec:
+  group: nexus.westyx.dev
+  names:
+    kind: NexusConnection
+    listKind: NexusConnectionList
+    plural: nexusconnections
+    shortNames:
+    - nconn
+    singular: nexusconnection
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.endpoint
+      name: Endpoint
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: NexusConnection is a reusable same-namespace Nexus service connection
+          and optional ESO bridge policy.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: NexusConnectionSpec defines the desired state of NexusConnection.
+            properties:
+              auth:
+                description: Auth configures Nexus authentication (WIF or opt-in wxs_
+                  API key Secret).
+                properties:
+                  apiKeySecretRef:
+                    description: APIKeySecretRef configures same-namespace wxs_ API
+                      key authentication.
+                    properties:
+                      key:
+                        description: Key within the Secret data containing the wxs_
+                          API key.
+                        minLength: 1
+                        type: string
+                      name:
+                        description: Name of the Secret in the same namespace. Must
+                          carry label nexus.westyx.dev/type=api-key.
+                        minLength: 1
+                        type: string
+                    required:
+                    - key
+                    - name
+                    type: object
+                  wif:
+                    description: WIF configures keyless Kubernetes TokenRequest authentication.
+                    properties:
+                      serviceAccountRef:
+                        description: ServiceAccountRef identifies the same-namespace
+                          ServiceAccount used for TokenRequest.
+                        properties:
+                          name:
+                            description: Name of the ServiceAccount in the same namespace.
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
+                    required:
+                    - serviceAccountRef
+                    type: object
+                type: object
+              endpoint:
+                description: |-
+                  Endpoint is the Nexus service HTTPS base URL (e.g. https://<slug>.westyx.dev).
+                  Must match the operator's --allowed-endpoint-hosts allowlist.
+                minLength: 1
+                pattern: ^https://
+                type: string
+              esoBridge:
+                description: ESOBridge configures optional ESO v1 WIF bridge callers
+                  and key allowlist.
+                properties:
+                  allowedCallers:
+                    description: |-
+                      AllowedCallers lists same-namespace ServiceAccounts permitted to read secrets via the bridge.
+                      Fail-closed: when empty, no caller is authorized.
+                    items:
+                      description: ESOBridgeCaller authorizes a same-namespace ServiceAccount
+                        to query the ESO WIF bridge.
+                      properties:
+                        serviceAccountName:
+                          description: ServiceAccountName is the authorized ServiceAccount
+                            name in the same namespace.
+                          minLength: 1
+                          type: string
+                        tokenSecretName:
+                          description: |-
+                            TokenSecretName is the same-namespace Secret where the operator mints and rotates
+                            a short-lived bridge-audience projected token labeled external-secrets.io/type=webhook.
+                          minLength: 1
+                          type: string
+                      required:
+                      - serviceAccountName
+                      - tokenSecretName
+                      type: object
+                    type: array
+                  allowedKeys:
+                    description: |-
+                      AllowedKeys restricts which secret keys callers may read via both list and single-key bridge endpoints.
+                      Empty means all secrets in the Nexus service are permitted.
+                    items:
+                      type: string
+                    type: array
+                type: object
+            required:
+            - auth
+            - endpoint
+            type: object
+          status:
+            description: NexusConnectionStatus defines the observed state of NexusConnection.
+            properties:
+              conditions:
+                description: Conditions represent the latest available observations
+                  of the connection's state.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              mintedCallers:
+                description: MintedCallers is the number of ESO bridge caller token
+                  Secrets currently managed.
+                format: int32
+                type: integer
+              observedGeneration:
+                description: ObservedGeneration is the most recent generation observed
+                  by the controller.
+                format: int64
+                type: integer
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

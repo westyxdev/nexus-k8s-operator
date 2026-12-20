@@ -1,0 +1,111 @@
+{{- if and .Values.esoBridge.enabled (eq .Values.mode "operator") -}}
+{{- fail "esoBridge.enabled=true requires mode to be 'eso-bridge' or 'all'" -}}
+{{- end -}}
+{{- if and (or (eq .Values.mode "eso-bridge") (eq .Values.mode "all")) (not .Values.esoBridge.enabled) -}}
+{{- fail "mode='eso-bridge' or 'all' requires esoBridge.enabled=true and esoBridge.tlsSecretName" -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "nexus-k8s-operator.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "nexus-k8s-operator.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "nexus-k8s-operator.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "nexus-k8s-operator.selectorLabels" . | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "nexus-k8s-operator.serviceAccountName" . }}
+      automountServiceAccountToken: true
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: manager
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --mode={{ .Values.mode }}
+            - --allowed-endpoint-hosts={{ join "," .Values.allowedEndpointHosts }}
+            - --wif-audience={{ .Values.wifAudience }}
+            - --enable-rollout={{ .Values.rollout.enabled }}
+            - --metrics-bind-address=:{{ .Values.metrics.port }}
+            - --health-probe-bind-address=:{{ .Values.healthProbe.port }}
+            {{- if .Values.leaderElection.enabled }}
+            - --leader-elect=true
+            - --leader-election-id={{ .Values.leaderElection.id }}
+            {{- end }}
+            {{- if .Values.esoBridge.enabled }}
+            - --bridge-audience={{ .Values.esoBridge.audience }}
+            - --bridge-bind-address=:{{ .Values.esoBridge.port }}
+            - --bridge-tls-cert=/etc/nexus-bridge/tls/tls.crt
+            - --bridge-tls-key=/etc/nexus-bridge/tls/tls.key
+            - --bridge-cache-ttl={{ .Values.esoBridge.cacheTTL }}
+            - --bridge-rate-limit-rpm={{ .Values.esoBridge.rateLimitRPM }}
+            - --bridge-rate-limit-burst={{ .Values.esoBridge.rateLimitBurst }}
+            {{- end }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+            - name: health
+              containerPort: {{ .Values.healthProbe.port }}
+              protocol: TCP
+            {{- if .Values.esoBridge.enabled }}
+            - name: bridge-https
+              containerPort: {{ .Values.esoBridge.port }}
+              protocol: TCP
+            {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          {{- if .Values.esoBridge.enabled }}
+          volumeMounts:
+            - name: bridge-tls
+              mountPath: /etc/nexus-bridge/tls
+              readOnly: true
+          {{- end }}
+      {{- if .Values.esoBridge.enabled }}
+      volumes:
+        - name: bridge-tls
+          secret:
+            secretName: {{ required "esoBridge.tlsSecretName is required when esoBridge.enabled=true" .Values.esoBridge.tlsSecretName }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

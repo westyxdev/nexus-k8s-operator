@@ -1,0 +1,8 @@
+Westyx Nexus Kubernetes Operator has been installed.
+
+Mode: {{ .Values.mode }}
+Allowed endpoint hosts: {{ join ", " .Values.allowedEndpointHosts }}
+WIF audience (operator-pinned): {{ .Values.wifAudience }}
+{{- if .Values.esoBridge.enabled }}
+ESO WIF Bridge: enabled on https://{{ include "nexus-k8s-operator.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.esoBridge.port }}
+{{- end }}

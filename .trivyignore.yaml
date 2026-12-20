@@ -1,0 +1,11 @@
+misconfigurations:
+  - id: KSV-0041
+    paths:
+      - "charts/nexus-k8s-operator/templates/rbac.yaml"
+      - "nexus-k8s-operator/templates/rbac.yaml"
+    statement: "nexus-k8s-operator is a multi-namespace secrets operator that reconciles NexusSecret objects into Kubernetes Secrets across namespaces; Secret watch caching is restricted to app.kubernetes.io/managed-by=nexus-k8s-operator and ownership conflicts never overwrite foreign Secrets."
+  - id: AVD-KSV-0041
+    paths:
+      - "charts/nexus-k8s-operator/templates/rbac.yaml"
+      - "nexus-k8s-operator/templates/rbac.yaml"
+    statement: "Alias of KSV-0041 for Trivy <=0.6x; nexus-k8s-operator requires ClusterRole access to manage Secrets across namespaces."
