@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -126,6 +127,15 @@ func run(ctx context.Context, cfg config, slogger *slog.Logger) error {
 			ByObject: map[client.Object]cache.ByObject{
 				&corev1.Secret{}:    {Label: managedSelector},
 				&corev1.ConfigMap{}: {Label: managedSelector},
+			},
+		},
+		Client: client.Options{
+			Cache: &client.CacheOptions{
+				// Never start cluster-scope list/watch informers for rollout targets (least-privilege get/patch RBAC).
+				DisableFor: []client.Object{
+					&appsv1.Deployment{},
+					&appsv1.StatefulSet{},
+				},
 			},
 		},
 	})

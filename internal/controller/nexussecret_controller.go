@@ -231,7 +231,15 @@ func (r *NexusSecretReconciler) applySyncResult(
 		return res, err
 	}
 
-	if err := TriggerRollouts(ctx, r.Client, nsSecret.Namespace, nsSecret.Spec.Rollout, contentHash); err != nil {
+	err = TriggerRollouts(
+		ctx,
+		r.reader(),
+		r.Client,
+		nsSecret.Namespace,
+		nsSecret.Spec.Rollout,
+		contentHash,
+	)
+	if err != nil {
 		log.FromContext(ctx).Error(err, "Rollout trigger failed")
 		r.recordEvent(nsSecret, corev1.EventTypeWarning, "RolloutError", err.Error())
 		return ctrl.Result{}, err
