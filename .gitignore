@@ -1,0 +1,19 @@
+# Binaries
+bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.out
+
+# Local tools & caches
+.envtest/
+*.tgz
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
